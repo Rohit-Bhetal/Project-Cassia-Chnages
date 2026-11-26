@@ -625,10 +625,16 @@ int sftl_checkpoint_due(struct sftl *fs)
 
 int sftl_checkpoint(struct sftl *fs)
 {
+	int ret;
+
 	if (!fs->wr)
 		return -EROFS;
 	if (fs->wr->wedged)
 		return -EIO;
+	/* A checkpoint the cache has not been drained into would miss writes. */
+	ret = sftl_cache_flush(fs);
+	if (ret)
+		return ret;
 	if (!sftl_checkpoint_due(fs))
 		return 0;
 	return commit(fs);
@@ -663,7 +669,9 @@ int sftl_writer_seal(struct sftl *fs)
 		return -EROFS;
 	if (fs->wr->wedged)
 		return -EIO;
-	ret = batch_flush(fs);
+	ret = sftl_cache_flush(fs);
+	if (!ret)
+		ret = batch_flush(fs);
 	return ret ? ret : frontier_close(fs);
 }
 
@@ -1107,6 +1115,9 @@ int sftl_writer_start(struct sftl *fs, unsigned int verify_every)
 		ret = -ENOMEM;
 		goto fail;
 	}
+	ret = sftl_cache_init(fs);
+	if (ret)
+		goto fail;
 
 	ret = sftl_recount_valid(fs);
 	if (ret)
@@ -1167,6 +1178,7 @@ void sftl_writer_stop(struct sftl *fs)
 
 	if (!w)
 		return;
+	sftl_cache_exit(fs);
 	sftl_free(w->pool);
 	sftl_free(w->meta_pool);
 	sftl_free(w->pend_lba);

@@ -19,7 +19,7 @@ obj-$(CONFIG_APPLE_PPN) += apple_ppn.o
 obj-$(CONFIG_APPLE_SFTL) += apple_ftl.o
 apple_ftl-y := apple_ftl_main.o sftl_map.o sftl_mount.o sftl_format.o sftl_lwvm.o
 ifeq ($(CONFIG_APPLE_SFTL_WRITE),y)
-apple_ftl-y += sftl_write.o
+apple_ftl-y += sftl_write.o sftl_cache.o
 else
 ccflags-y += -DSFTL_NO_WRITE
 endif

@@ -92,6 +92,7 @@ typedef uint64_t u64;
 #define SFTL_MAX_CTX		8u
 #define SFTL_REPLAY_LOG		64u
 #define SFTL_PAD_RUN_MAX	16u
+#define SFTL_WCACHE_PAGES	64u	/* write-back cache: 1 MiB of RAM */
 
 struct sftl_prog {
 	u8 bank;
@@ -176,7 +177,22 @@ struct sftl_frontier {
 	u32 nent;
 };
 
+/* One page-aligned group of four LBAs held in RAM; see sftl_cache.c. */
+struct sftl_wcache_ent {
+	u32 base;			/* page-aligned LBA, or free */
+	u8 valid;			/* one bit per slot */
+	u64 seq;			/* for the LRU */
+};
+
+struct sftl_wcache {
+	struct sftl_wcache_ent ent[SFTL_WCACHE_PAGES];
+	u8 *data;			/* SFTL_WCACHE_PAGES of page data */
+	u64 seq;
+	u32 used;
+};
+
 struct sftl_writer {
+	struct sftl_wcache *wc;		/* write-back cache, NULL if none */
 	u8 *pool;			/* SFTL_BATCH_PAGES of data, then meta */
 	u8 *meta_pool;
 	struct sftl_prog prog[SFTL_BATCH_PAGES];
@@ -427,6 +443,20 @@ static inline int sftl_checkpoint(struct sftl *fs)
 {
 	return 0;
 }
+static inline int sftl_write_cached(struct sftl *fs, u32 lba, u32 count,
+				    const u8 *src)
+{
+	return -EROFS;
+}
+static inline bool sftl_cache_lookup(struct sftl *fs, u32 lba, u8 *out)
+{
+	return false;
+}
+static inline int sftl_cache_flush(struct sftl *fs)
+{
+	return 0;
+}
+static inline void sftl_cache_exit(struct sftl *fs) { }
 #else
 int sftl_writer_start(struct sftl *fs, unsigned int verify_every);
 void sftl_writer_stop(struct sftl *fs);
@@ -439,6 +469,13 @@ int sftl_gc_plan(struct sftl *fs, u32 *victims, u32 *nv, u32 *lbas, u32 *count);
 int sftl_gc(struct sftl *fs);
 int sftl_writer_seal(struct sftl *fs);
 int sftl_erase_spare(struct sftl *fs, u32 sb);
+
+/* sftl_cache.c: the write-back cache in front of sftl_write() */
+int sftl_cache_init(struct sftl *fs);
+void sftl_cache_exit(struct sftl *fs);
+int sftl_write_cached(struct sftl *fs, u32 lba, u32 count, const u8 *src);
+bool sftl_cache_lookup(struct sftl *fs, u32 lba, u8 *out);
+int sftl_cache_flush(struct sftl *fs);
 #endif
 
 /* sftl_lwvm.c */

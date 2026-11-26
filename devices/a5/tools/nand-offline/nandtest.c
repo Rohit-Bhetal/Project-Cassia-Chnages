@@ -910,6 +910,109 @@ static void fault_tests(const char *dir)
 	incident_test(dir);
 }
 
+/*
+ * The write cache: that staging costs nothing, that a cached LBA reads back
+ * before it is on the media, that a page filled slot by slot writes back as
+ * one program with no sibling read, and that the eviction path is sound.
+ */
+static void cache_tests(struct device *d)
+{
+	struct sftl *fs = calloc(1, sizeof(*fs));
+	u8 *buf = malloc(SFTL_LBA_SIZE), *out = malloc(SFTL_LBA_SIZE);
+	u32 base = 3600000;		/* page-aligned, clear of writer_tests */
+	unsigned long progs, reads;
+	unsigned int i, bad = 0;
+	int ret;
+
+	printf("== write cache\n");
+	assert(!sftl_init(fs, &dev_ops, d));
+	assert(!sftl_mount(fs));
+	for (i = 0; i < SFTL_BANKS; i++)
+		d->usage[i] = fs->usage[i];
+	d->writes_enabled = true;
+	/* No read-back verification, so every read below is the FTL's own. */
+	ret = sftl_writer_start(fs, 1000000);
+	CHECK(!ret, "writer start (%d)", ret);
+	if (ret)
+		return;
+
+	/* Four single-LBA writes filling one page: nothing reaches the media. */
+	progs = d->progs;
+	for (i = 0; i < SFTL_LBAS_PER_PAGE; i++) {
+		pattern(buf, base + i, 7);
+		if (sftl_write_cached(fs, base + i, 1, buf))
+			bad++;
+	}
+	CHECK(!bad, "four LBAs staged");
+	CHECK(d->progs == progs, "staging programs nothing (%lu)", d->progs - progs);
+
+	/* Read-your-writes while it is still only in RAM. */
+	pattern(buf, base + 2, 7);
+	CHECK(!sftl_read_lba(fs, base + 2, out, NULL) &&
+	      !memcmp(out, buf, SFTL_LBA_SIZE), "cached LBA reads back before flush");
+
+	reads = d->reads;
+	CHECK(!sftl_cache_flush(fs), "flush");
+	CHECK(d->progs - progs == 1, "a full page is one program (%lu)", d->progs - progs);
+	CHECK(d->reads == reads, "a full page reads no sibling (%lu)", d->reads - reads);
+
+	/* Overwriting the same page, now that all four LBAs are mapped. */
+	progs = d->progs;
+	reads = d->reads;
+	for (i = 0; i < SFTL_LBAS_PER_PAGE; i++) {
+		pattern(buf, base + i, 11);
+		if (sftl_write_cached(fs, base + i, 1, buf))
+			bad++;
+	}
+	CHECK(!sftl_cache_flush(fs) && !bad, "whole-page overwrite");
+	CHECK(d->progs - progs == 1, "overwrite is one program (%lu)", d->progs - progs);
+	CHECK(d->reads == reads, "overwrite reads no sibling (%lu)", d->reads - reads);
+
+	/* What it costs without the cache: the other three slots are read back. */
+	progs = d->progs;
+	reads = d->reads;
+	pattern(buf, base + 1, 12);
+	CHECK(!sftl_write(fs, base + 1, 1, buf), "uncached partial write");
+	CHECK(d->reads - reads == SFTL_LBAS_PER_PAGE - 1,
+	      "uncached partial write reads %lu siblings", d->reads - reads);
+
+	/* More distinct pages than the cache holds: the oldest are written back. */
+	{
+		u32 p0 = base + 1024;
+
+		progs = d->progs;
+		for (i = 0; i <= SFTL_WCACHE_PAGES; i++) {
+			pattern(buf, p0 + i * SFTL_LBAS_PER_PAGE, 13);
+			if (sftl_write_cached(fs, p0 + i * SFTL_LBAS_PER_PAGE, 1, buf))
+				bad++;
+		}
+		CHECK(!bad, "%u pages staged, one more than the cache holds",
+		      SFTL_WCACHE_PAGES + 1);
+		CHECK(d->progs > progs, "the cache evicted (%lu programs)", d->progs - progs);
+		CHECK(!sftl_cache_flush(fs), "flush after eviction");
+		for (i = 0; i <= SFTL_WCACHE_PAGES; i++) {
+			u32 lba = p0 + i * SFTL_LBAS_PER_PAGE;
+
+			pattern(buf, lba, 13);
+			if (sftl_read_lba(fs, lba, out, NULL) ||
+			    memcmp(out, buf, SFTL_LBA_SIZE))
+				bad++;
+		}
+		CHECK(!bad, "every staged page reads back after the flush");
+	}
+
+	/* The uncached write above must still be the newest for its LBA. */
+	pattern(buf, base + 1, 12);
+	CHECK(!sftl_read_lba(fs, base + 1, out, NULL) &&
+	      !memcmp(out, buf, SFTL_LBA_SIZE), "uncached write survives the cache");
+
+	sftl_writer_stop(fs);
+	sftl_exit(fs);
+	free(fs);
+	free(buf);
+	free(out);
+}
+
 static void writer_tests(struct device *d, const char *dir)
 {
 	struct sftl *fs = calloc(1, sizeof(*fs));
@@ -1433,8 +1536,10 @@ int main(int argc, char **argv)
 	if (argc > 3)
 		header_check(argv[3]);
 
-	if (do_write)
+	if (do_write) {
 		writer_tests(d, argv[1]);
+		cache_tests(d);
+	}
 
 done:
 	printf("\n%d checks passed, %d failed\n", checks_passed, checks_failed);

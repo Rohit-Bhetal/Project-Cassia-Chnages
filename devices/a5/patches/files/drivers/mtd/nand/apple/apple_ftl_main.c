@@ -45,6 +45,11 @@ static char *write_volume = "";
 module_param(write_volume, charp, 0444);
 MODULE_PARM_DESC(write_volume, "Name of the only LwVM volume that may be written");
 
+static bool write_cache = true;
+module_param(write_cache, bool, 0444);
+MODULE_PARM_DESC(write_cache,
+		 "Hold writes in RAM until the page is whole (off: every write programs at once)");
+
 static bool skip_checkpoint;
 module_param(skip_checkpoint, bool, 0644);
 MODULE_PARM_DESC(skip_checkpoint,
@@ -158,7 +163,7 @@ static int do_write(struct ftl_disk *d, u32 rel, u32 count, const u8 *buf)
 				break;
 			n++;
 		}
-		ret = sftl_write(&in->fs, start, n, buf + i * SFTL_LBA_SIZE);
+		ret = sftl_write_cached(&in->fs, start, n, buf + i * SFTL_LBA_SIZE);
 		if (ret)
 			return ret;
 		i += n;
@@ -183,7 +188,12 @@ static blk_status_t ftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 	blk_mq_start_request(rq);
 
 	if (req_op(rq) == REQ_OP_FLUSH) {
-		blk_mq_end_request(rq, BLK_STS_OK);
+		mutex_lock(&in->lock);
+		ret = in->going ? -ENODEV : sftl_cache_flush(&in->fs);
+		mutex_unlock(&in->lock);
+		if (ret)
+			pr_err_ratelimited("apple_ftl: flush: %d\n", ret);
+		blk_mq_end_request(rq, ret ? BLK_STS_IOERR : BLK_STS_OK);
 		return BLK_STS_OK;
 	}
 	if (req_op(rq) != REQ_OP_READ && req_op(rq) != REQ_OP_WRITE) {
@@ -261,6 +271,11 @@ static int create_disk(struct ftl_instance *in, u32 part, u32 nlbas, bool writab
 		.max_hw_sectors = MAX_REQ_LBAS << 3,
 		.max_segments = USHRT_MAX,
 		.max_segment_size = UINT_MAX,
+		/*
+		 * sftl_write_cached() holds writes in RAM, so the block layer
+		 * must keep sending REQ_OP_FLUSH; without this it drops them.
+		 */
+		.features = writable && write_cache ? BLK_FEAT_WRITE_CACHE : 0,
 	};
 	struct ftl_disk *d = &in->disk[in->ndisks];
 	struct gendisk *gd;
@@ -415,6 +430,8 @@ static int ftl_do_mount(void)
 			pr_err("apple_ftl: writer refused: %d\n", ret);
 			goto err_free;
 		}
+		if (!write_cache)
+			sftl_cache_exit(&in->fs);
 		in->writing = true;
 	}
 

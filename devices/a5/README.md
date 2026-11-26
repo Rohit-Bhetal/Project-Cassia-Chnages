@@ -288,6 +288,17 @@ The NAND's rows are the CPU moving every byte (no DMA yet): the raw read in
 the last row shows the chips have more to give than the driver takes today,
 and DMA is where the rest is.
 
+Those numbers are from before the write cache. The media's unit is a 16 KiB
+page of four LBAs, so a 4 KiB write used to read the page's other three LBAs
+back and rewrite them, then program, before it returned — the reason small
+fsyncs hurt. `sftl_cache.c` now holds written LBAs in RAM (1 MiB, 64 pages)
+until the page is complete or something flushes it: a complete page programs
+once and reads no sibling. The disk says it has a write cache, so `fsync`
+drains it the ordinary way, and a checkpoint drains it first;
+`apple_ftl.write_cache=0` turns it off and programs every write at once, as
+before. What this is worth on the device has not been measured yet; the
+offline harness covers the behaviour.
+
 ### A USB flash drive
 
 The controller can do it: `GHWCFG2` reads back a full HNP/SRP-capable OTG core
@@ -866,7 +877,7 @@ Build products (`output/`) and stock firmware are not tracked; everything in
   next to iOS~~ ✓ → ~~started from iOS, no computer~~ ✓ (the Cascadia app).
 - **Open** — the NAND install on iOS versions other than 8.4.1
   ([docs/research/p105-nand-other-ios.md](docs/research/p105-nand-other-ios.md)),
-  a write cache for the NAND (small fsyncs are slow) and TRIM,
+  TRIM for the NAND (its write cache is in, but unmeasured on the device),
   DMA for the NAND and the USB link, USB host mode, the headphone jack and
   the microphones, GLSL 1.30 for the GPU.
 

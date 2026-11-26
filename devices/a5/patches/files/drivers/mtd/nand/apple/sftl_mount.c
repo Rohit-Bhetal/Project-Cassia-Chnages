@@ -910,6 +910,14 @@ int sftl_read_lba(struct sftl *fs, u32 lba, u8 *out, u8 *meta16)
 
 	if (lba >= fs->total_lbas)
 		return -EINVAL;
+	if (meta16) {
+		/* The cache has no metadata to hand back; put it on the media. */
+		ret = sftl_cache_flush(fs);
+		if (ret)
+			return ret;
+	} else if (sftl_cache_lookup(fs, lba, out)) {
+		return 0;
+	}
 	vba = sftl_map_get(&fs->map, lba);
 	if (vba == SFTL_UNMAPPED) {
 		memset(out, 0, SFTL_LBA_SIZE);

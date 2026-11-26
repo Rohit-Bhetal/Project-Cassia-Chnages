@@ -1418,6 +1418,7 @@ Exact interface of `devices/a5/initramfs/sbin/p105-nand-root`, which must keep w
 | `/sys/module/apple_ftl/parameters/enable_write` | read-only flag set on the command line; `Y` = the FTL may write |
 | `/sys/module/apple_ftl/parameters/write_volume` | read-only, name of the only volume that may be writable; stage 1 requires it to equal `Linux` when `enable_write = Y` |
 | `/sys/module/apple_ppn/parameters/allow_write` | read-only; `Y` required when `enable_write = Y`, `N` when not; absent is acceptable only when `enable_write ≠ Y`. Without it set, program and erase return an error |
+| `/sys/module/apple_ftl/parameters/write_cache` | read-only, `Y` by default: writes wait in RAM until their 16 KiB page is whole (`sftl_cache.c`). `apple_ftl.write_cache=0` programs every write at once, as before the cache; the disk then declares no write cache either |
 
 Stage 1 then expects `/dev/ftl0p2` to exist, `/sys/class/block/ftl0p2/ro` to be `0`
 when writable, and mounts ext4 with `rw,noatime,commit=30`.

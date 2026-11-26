@@ -6,6 +6,14 @@ overlay of the dump. The dump is only ever read.
     make
     ./nandtest "<dump-dir>" --write "<nand-backup>/I1"
 
+`make check` runs `cachetest`, which needs no dump: the write cache
+(`sftl_cache.c`) calls nothing but `sftl_write()`, so it is checked against a
+stand-in that counts what the real one would have cost — one program per page
+touched, one sibling read per mapped slot the caller did not supply. Staging,
+read-your-writes, the full page at one program and no sibling read, eviction
+and its preference for a page it can write for free, flush order, a failed
+write-back, a wedged writer, and `write_cache=0`.
+
 `<dump-dir>` holds `bus{N}-cau{C}.b{S}.bin` + `.st` for S = 0, 500, 1000 (the
 `w0c` dump). The third argument is optional: a prefix of saved LwVM headers,
 parsed as a check. Without `--write`, only the read-side tests run.
@@ -13,7 +21,9 @@ parsed as a check. Without `--write`, only the read-side tests run.
 The writer tests enforce on the overlay what the hardware requires: erase before
 program, ascending pages in a block, no touching of non-FTL blocks. The tests
 cover partial pages and siblings, close and BTOC, commit, crash replay, reclaim,
-tree compaction and remount.
+tree compaction and remount, and the write cache: staging, read-your-writes
+before a flush, a full page costing one program and no sibling read, and
+eviction when more pages are staged than it holds.
 
 Credit: the format and the first write path on this package are the work of
 crystal-lized.
