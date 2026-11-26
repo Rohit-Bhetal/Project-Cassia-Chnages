@@ -296,8 +296,17 @@ until the page is complete or something flushes it: a complete page programs
 once and reads no sibling. The disk says it has a write cache, so `fsync`
 drains it the ordinary way, and a checkpoint drains it first;
 `apple_ftl.write_cache=0` turns it off and programs every write at once, as
-before. What this is worth on the device has not been measured yet; the
-offline harness covers the behaviour.
+before.
+
+How much it is worth depends entirely on where the writes land, and the
+offline model (`tools/nand-offline/cachetest`, a cost model, not the device)
+puts numbers on it: over 4000 one-LBA writes, sequential as a filesystem's
+writeback makes them, 1191 programs and 382 sibling reads against 4000 and
+6000 without the cache. The same 4000 writes scattered at random save 6%,
+because a page is evicted or flushed long before its four slots are filled.
+So the gain is real for writeback and for a log being appended to, and close
+to nothing for scattered small writes. None of this is measured on the iPad
+yet.
 
 ### A USB flash drive
 

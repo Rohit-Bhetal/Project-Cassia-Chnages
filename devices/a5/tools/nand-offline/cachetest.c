@@ -122,9 +122,63 @@ static u8 *lba_buf(u8 fill)
 	return buf;
 }
 
+/*
+ * A buffer whose LBAs differ from one another, so a run written at the wrong
+ * offset cannot pass for one written at the right one.  Never 0: the media
+ * model uses 0 for "never written".
+ */
+#define MAX_RUN		16u
+
+static u8 stamp(u32 lba, u8 tag)
+{
+	u8 v = (u8)(lba * 31u + tag * 131u);
+
+	return v ? v : 1;
+}
+
+static u8 *run_buf(u32 lba, u32 count, u8 tag)
+{
+	static u8 buf[MAX_RUN * SFTL_LBA_SIZE];
+	u32 i;
+
+	for (i = 0; i < count; i++)
+		memset(buf + (size_t)i * SFTL_LBA_SIZE, stamp(lba + i, tag),
+		       SFTL_LBA_SIZE);
+	return buf;
+}
+
 static bool media_is(u32 lba, u8 fill)
 {
 	return media[lba] == fill;
+}
+
+/*
+ * A few tests want a working set to stay resident, so they need a cache of at
+ * least this many entries.  They are skipped rather than failed if
+ * SFTL_WCACHE_PAGES is tuned below it; the rest hold at any size.
+ */
+#define NEEDS_ENTRIES	8u
+
+static bool too_small(const char *name, u32 need)
+{
+	if (SFTL_WCACHE_PAGES >= need)
+		return false;
+	printf("  skip %s: needs %u entries, built with %u\n", name, need,
+	       SFTL_WCACHE_PAGES);
+	return true;
+}
+
+/*
+ * The eviction tests stage one page past capacity from their own base, so a
+ * cache tuned very large outgrows the model's media rather than the driver.
+ */
+static bool wont_fit(const char *name, u32 base)
+{
+	if (base + (SFTL_WCACHE_PAGES + 1) * SFTL_LBAS_PER_PAGE <= NLBA)
+		return false;
+	printf("  skip %s: %u entries outgrow the model's %u LBAs\n", name,
+	       SFTL_WCACHE_PAGES, NLBA);
+	return true;
 }
 
 /* ---- the tests --------------------------------------------------------- */
@@ -225,6 +279,10 @@ static void test_eviction(void)
 	unsigned int i, bad = 0;
 
 	printf("== eviction\n");
+	if (wont_fit("eviction", p0)) {
+		fs_free(fs);
+		return;
+	}
 	media_reset();
 
 	/* Exactly as many distinct pages as the cache holds: nothing evicted. */
@@ -261,6 +319,11 @@ static void test_eviction_prefers_a_full_page(void)
 	unsigned int i;
 
 	printf("== eviction prefers a page it can write for free\n");
+	if (too_small("eviction preference", 2) ||	/* one entry: no choice */
+	    wont_fit("eviction preference", p0)) {
+		fs_free(fs);
+		return;
+	}
 	media_reset();
 
 	/* The oldest entry is partial; every other one is complete. */
@@ -288,6 +351,10 @@ static void test_flush_is_ordered(void)
 	unsigned int i, bad = 0;
 
 	printf("== flush order\n");
+	if (too_small("flush order", NEEDS_ENTRIES)) {
+		fs_free(fs);
+		return;
+	}
 	media_reset();
 
 	/* Stage eight pages newest-first, so LRU order is the reverse of LBA order. */
@@ -348,6 +415,258 @@ static void test_refusals(void)
 	fs_free(fs);
 }
 
+/* ---- the deep one: the cache must be invisible ------------------------- */
+
+#define NOPS	4000u
+
+struct op {
+	u32 lba, count;
+	u8 tag;
+	bool flush;
+};
+
+static struct op ops[NOPS];
+
+static u32 rnd_state = 12345;
+
+static u32 rnd(void)
+{
+	rnd_state = rnd_state * 1103515245u + 12345u;
+	return rnd_state >> 8;
+}
+
+enum where { SCATTERED, SEQUENTIAL };
+
+static void ops_build(u32 max_run, enum where w)
+{
+	unsigned int i;
+	u32 next = 0;
+
+	rnd_state = 12345;
+	for (i = 0; i < NOPS; i++) {
+		ops[i].count = rnd() % max_run + 1;
+		if (w == SCATTERED) {
+			/*
+			 * A small span, so pages are revisited often and the
+			 * cache is exercised rather than merely filled.
+			 */
+			ops[i].lba = rnd() % (600 - MAX_RUN);
+		} else {
+			/* What a filesystem's writeback looks like. */
+			ops[i].lba = next;
+			next += ops[i].count;
+			if (next > NLBA - MAX_RUN)
+				next = 0;
+		}
+		ops[i].tag = (u8)(rnd() & 0xff);
+		ops[i].flush = (rnd() % 16) == 0;
+	}
+}
+
+/* used must equal the entries in use, and no base may appear twice. */
+static bool cache_consistent(struct sftl *fs)
+{
+	struct sftl_wcache *c = fs->wr->wc;
+	unsigned int i, j, n = 0;
+
+	for (i = 0; i < SFTL_WCACHE_PAGES; i++) {
+		if (c->ent[i].base == SFTL_UNMAPPED)
+			continue;
+		n++;
+		if (c->ent[i].base % SFTL_LBAS_PER_PAGE)
+			return false;
+		if (!c->ent[i].valid)
+			return false;	/* in use but holding nothing */
+		for (j = i + 1; j < SFTL_WCACHE_PAGES; j++)
+			if (c->ent[j].base == c->ent[i].base)
+				return false;
+	}
+	return n == c->used;
+}
+
+static void test_cache_is_invisible(const char *what, u32 max_run, enum where w)
+{
+	static u8 ref[NLBA];		/* what every LBA should hold */
+	static u8 with_cache[NLBA];
+	struct sftl *fs;
+	unsigned long cached_progs, cached_reads, plain_progs, plain_reads;
+	unsigned int i, j;
+	unsigned int bad_read = 0, bad_consistent = 0, bad_err = 0;
+
+	printf("== the cache is invisible: %s (%u random operations)\n", what, NOPS);
+	ops_build(max_run, w);
+
+	/* Pass one: through the cache, checking every read as it goes. */
+	memset(ref, 0, sizeof(ref));
+	media_reset();
+	fs = fs_new(true);
+	for (i = 0; i < NOPS; i++) {
+		const struct op *o = &ops[i];
+		u8 out[SFTL_LBA_SIZE];
+
+		if (sftl_write_cached(fs, o->lba, o->count, run_buf(o->lba, o->count, o->tag)))
+			bad_err++;
+		for (j = 0; j < o->count; j++)
+			ref[o->lba + j] = stamp(o->lba + j, o->tag);
+		if (o->flush && sftl_cache_flush(fs))
+			bad_err++;
+		if (!cache_consistent(fs))
+			bad_consistent++;
+
+		/* Read-your-writes: the cache first, the media behind it. */
+		for (j = 0; j < 8; j++) {
+			u32 lba = rnd() % 600;
+			u8 got = sftl_cache_lookup(fs, lba, out) ? out[0] : media[lba];
+
+			if (got != ref[lba])
+				bad_read++;
+		}
+	}
+	CHECK(!bad_err, "no operation failed");
+	CHECK(!bad_consistent, "the cache stayed consistent (%u bad)", bad_consistent);
+	CHECK(!bad_read, "every read matched the reference (%u bad)", bad_read);
+
+	CHECK(!sftl_cache_flush(fs), "final flush");
+	CHECK(fs->wr->wc->used == 0, "the cache drained (%u left)", fs->wr->wc->used);
+	memcpy(with_cache, media, sizeof(media));
+	cached_progs = programs;
+	cached_reads = sibling_reads;
+	fs_free(fs);
+
+	CHECK(!memcmp(with_cache, ref, sizeof(ref)),
+	      "the media matches the reference after the flush");
+
+	/* Pass two: the same stream straight through sftl_write(). */
+	media_reset();
+	fs = fs_new(false);
+	for (i = 0; i < NOPS; i++) {
+		const struct op *o = &ops[i];
+
+		if (sftl_write_cached(fs, o->lba, o->count, run_buf(o->lba, o->count, o->tag)))
+			bad_err++;
+	}
+	plain_progs = programs;
+	plain_reads = sibling_reads;
+	fs_free(fs);
+
+	CHECK(!bad_err, "no uncached operation failed");
+	CHECK(!memcmp(with_cache, media, sizeof(media)),
+	      "cached and uncached leave byte-identical media");
+
+	printf("  cached:   %lu programs, %lu sibling reads\n", cached_progs, cached_reads);
+	printf("  uncached: %lu programs, %lu sibling reads\n", plain_progs, plain_reads);
+	CHECK(cached_progs < plain_progs && cached_reads < plain_reads,
+	      "the cache cost less on both counts");
+}
+
+/* Writes that span pages, straddle entries and overlap each other. */
+static void test_spans_and_overlaps(void)
+{
+	struct sftl *fs = fs_new(true);
+	u32 base = 900 * SFTL_LBAS_PER_PAGE;
+	u8 out[SFTL_LBA_SIZE];
+	unsigned int i, bad = 0;
+
+	printf("== spans and overlaps\n");
+	if (too_small("spans and overlaps", NEEDS_ENTRIES)) {
+		fs_free(fs);
+		return;
+	}
+	media_reset();
+
+	/* One write across four pages, starting mid-page. */
+	CHECK(!sftl_write_cached(fs, base + 2, 13, run_buf(base + 2, 13, 1)),
+	      "a 13-LBA write starting mid-page");
+	CHECK(fs->wr->wc->used == 4, "it took four entries (%u)", fs->wr->wc->used);
+	for (i = 0; i < 13; i++)
+		if (!sftl_cache_lookup(fs, base + 2 + i, out) ||
+		    out[0] != stamp(base + 2 + i, 1))
+			bad++;
+	CHECK(!bad, "every LBA of the span is cached at its own offset");
+
+	/* Overlap it, half in the cache and half past it. */
+	CHECK(!sftl_write_cached(fs, base + 8, 8, run_buf(base + 8, 8, 2)),
+	      "an overlapping write");
+	for (i = 0; i < 8; i++)
+		if (!sftl_cache_lookup(fs, base + 8 + i, out) ||
+		    out[0] != stamp(base + 8 + i, 2))
+			bad++;
+	CHECK(!bad, "the overlap won");
+	for (i = 2; i < 8; i++)
+		if (!sftl_cache_lookup(fs, base + i, out) || out[0] != stamp(base + i, 1))
+			bad++;
+	CHECK(!bad, "what it did not cover is untouched");
+	CHECK(cache_consistent(fs), "the cache is consistent");
+
+	/* Rewriting the same slot many times still programs once. */
+	counters_reset();
+	for (i = 0; i < 50; i++)
+		sftl_write_cached(fs, base + 40, 1, run_buf(base + 40, 1, (u8)i));
+	CHECK(programs == 0, "50 rewrites of one LBA program nothing (%lu)", programs);
+	CHECK(!sftl_cache_flush(fs), "flush");
+	CHECK(media[base + 40] == stamp(base + 40, 49), "the last rewrite is the one kept");
+
+	fs_free(fs);
+}
+
+/*
+ * A full cache whose eviction fails: the staging write must report it and
+ * leave the cache in a state a later flush can still drain, losing nothing
+ * that was already accepted.
+ */
+static void test_eviction_failure(void)
+{
+	struct sftl *fs = fs_new(true);
+	u32 p0 = 100 * SFTL_LBAS_PER_PAGE;
+	u8 out[SFTL_LBA_SIZE];
+	unsigned int i, bad = 0;
+
+	printf("== an eviction that fails\n");
+	if (wont_fit("a failed eviction", p0)) {
+		fs_free(fs);
+		return;
+	}
+	media_reset();
+
+	for (i = 0; i < SFTL_WCACHE_PAGES; i++)
+		if (sftl_write_cached(fs, p0 + i * SFTL_LBAS_PER_PAGE, 1,
+				      run_buf(p0 + i * SFTL_LBAS_PER_PAGE, 1, 5)))
+			bad++;
+	CHECK(!bad, "the cache is full");
+
+	/* The next new page must evict, and the eviction cannot write. */
+	write_errno = -EIO;
+	counters_reset();
+	CHECK(sftl_write_cached(fs, p0 + SFTL_WCACHE_PAGES * SFTL_LBAS_PER_PAGE, 1,
+				run_buf(0, 1, 6)) == -EIO,
+	      "the staging write reports the failed eviction");
+	CHECK(cache_consistent(fs), "the cache is still consistent");
+	CHECK(fs->wr->wc->used == SFTL_WCACHE_PAGES, "nothing was dropped (%u)",
+	      fs->wr->wc->used);
+	for (i = 0; i < SFTL_WCACHE_PAGES; i++)
+		if (!sftl_cache_lookup(fs, p0 + i * SFTL_LBAS_PER_PAGE, out) ||
+		    out[0] != stamp(p0 + i * SFTL_LBAS_PER_PAGE, 5))
+			bad++;
+	CHECK(!bad, "every accepted write is still there");
+
+	/* A write into a page already cached needs no eviction, so it works. */
+	CHECK(!sftl_write_cached(fs, p0 + 1, 1, run_buf(p0 + 1, 1, 7)),
+	      "a write into a cached page still goes in");
+
+	/* Once the media takes writes again, the lot drains. */
+	write_errno = 0;
+	CHECK(!sftl_cache_flush(fs), "flush once the media recovers");
+	CHECK(fs->wr->wc->used == 0, "the cache drained (%u)", fs->wr->wc->used);
+	for (i = 0; i < SFTL_WCACHE_PAGES; i++)
+		if (media[p0 + i * SFTL_LBAS_PER_PAGE] !=
+		    stamp(p0 + i * SFTL_LBAS_PER_PAGE, 5))
+			bad++;
+	CHECK(!bad, "every accepted write reached the media");
+	CHECK(media[p0 + 1] == stamp(p0 + 1, 7), "including the one taken after the failure");
+
+	fs_free(fs);
+}
+
 int main(void)
 {
 	test_staging_and_full_page();
@@ -356,6 +675,11 @@ int main(void)
 	test_eviction_prefers_a_full_page();
 	test_flush_is_ordered();
 	test_refusals();
+	test_spans_and_overlaps();
+	test_eviction_failure();
+	test_cache_is_invisible("scattered, mixed runs", MAX_RUN, SCATTERED);
+	test_cache_is_invisible("scattered, one LBA at a time", 1, SCATTERED);
+	test_cache_is_invisible("sequential, one LBA at a time", 1, SEQUENTIAL);
 
 	printf("\n%d checks passed, %d failed\n", checks_passed, checks_failed);
 	return checks_failed ? 1 : 0;
